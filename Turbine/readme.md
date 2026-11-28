@@ -4,7 +4,7 @@ Designed by mo0d and build togehter with me. Taking the base of Xonhall, putting
 
 <img src="https://github.com/The-Duke-96/Xonotic_Maps/blob/main/Turbine/Imgs/inside_view.png" width="1200" height="900">
 <img src="https://github.com/The-Duke-96/Xonotic_Maps/blob/main/Turbine/Imgs/top_view.png" width="1200" height="900">
-<img src="https://github.com/The-Duke-96/Xonotic_Maps/blob/main/TurbineImgs/side_top_view.png" width="1200" height="900">
+<img src="https://github.com/The-Duke-96/Xonotic_Maps/blob/main/Turbine/Imgs/side_top_view.png" width="1200" height="900">
 <img src="https://github.com/The-Duke-96/Xonotic_Maps/blob/main/Turbine/Imgs/base_view.png" width="1200" height="900">
 <img src="https://github.com/The-Duke-96/Xonotic_Maps/blob/main/Turbine/Imgs/base_behind_view.png" width="1200" height="900">
 <img src="https://github.com/The-Duke-96/Xonotic_Maps/blob/main/Turbine/Imgs/behide_base_view.png" width="1200" height="900">
