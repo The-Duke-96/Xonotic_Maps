@@ -111,6 +111,15 @@ try:
 except ImportError:
     pass
 
+if sys.version_info < (3, 8):
+    sys.exit("This script needs Python 3.8 or newer.")
+
+# File names are bytes on Linux and do not have to be valid text. Print them with escapes
+# instead of crashing on them.
+for _stream in (sys.stdout, sys.stderr):
+    if hasattr(_stream, "reconfigure"):
+        _stream.reconfigure(errors="backslashreplace")
+
 
 # ---------------------------------------------------------------------------
 # CONSTANTS
@@ -132,6 +141,18 @@ DEFAULT_CONFIG = {
     "xonotic_dirs": None,         # list of folders searched for assets; None = ~/.xonotic
     "include_map_source": True,   # ship maps/*.map inside the .pk3
     "projects_dir": None,         # None = the folder this script lives in
+}
+
+# The type each setting must have in the config file. A value of another type is ignored
+# (and reported once) instead of breaking the tool later.
+CONFIG_TYPES = {
+    "custom_export_dir": (str, type(None)),
+    "pk3_prefix": (str,),
+    "rev_prefix": (str,),
+    "xonotic_dirs": (list, type(None)),
+    "xonotic_data_dir": (str, type(None)),      # single folder of older versions
+    "include_map_source": (bool,),
+    "projects_dir": (str, type(None)),
 }
 
 # Where Xonotic keeps the user's data on Linux. This is the only search path set
@@ -283,28 +304,64 @@ def is_cancel(text: str) -> bool:
 # ---------------------------------------------------------------------------
 
 
+_reported_messages: set = set()
+
+
+def report_once(message: str) -> None:
+    """Print a warning only the first time (settings are loaded many times per run)."""
+    if message not in _reported_messages:
+        _reported_messages.add(message)
+        print(message)
+
+
 def load_config() -> dict:
-    """Load settings from the JSON file, filling in defaults for missing keys."""
+    """Load settings from the JSON file, filling in defaults for missing keys.
+
+    A broken or odd file never stops the tool: an unreadable file or a value of
+    the wrong type is reported once and the defaults are used instead.
+    """
     config = dict(DEFAULT_CONFIG)
-    if CONFIG_FILE.exists():
-        try:
-            with open(CONFIG_FILE, "r", encoding="utf-8") as f:
-                data = json.load(f)
-            if isinstance(data, dict):
-                config.update(data)
-        except (OSError, json.JSONDecodeError) as e:
-            # A broken config must not stop the tool - warn and use defaults.
-            print(f"[WARNING] Could not read config file ({e}). Using defaults.")
+    if not CONFIG_FILE.exists():
+        return config
+    try:
+        with open(CONFIG_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError) as e:           # ValueError: bad JSON or bad UTF-8
+        report_once(f"[WARNING] Could not read config file ({e}). Using defaults.")
+        return config
+    if not isinstance(data, dict):
+        report_once("[WARNING] The config file does not hold a table of settings. "
+                    "Using defaults.")
+        return config
+    for key, value in data.items():
+        if key in CONFIG_TYPES and not isinstance(value, CONFIG_TYPES[key]):
+            report_once(f"[WARNING] Ignoring the setting '{key}' in the config file "
+                        f"(wrong type).")
+        else:
+            config[key] = value                  # unknown keys are kept, so they survive a save
     return config
 
 
-def save_config(config: dict) -> None:
-    """Write the settings dictionary to the JSON file next to the script."""
+def save_config(config: dict) -> bool:
+    """Write the settings to the JSON file next to the script.
+
+    Writes a temporary file first and moves it into place, so a full disk or a
+    crash cannot leave a half-written config behind. Returns False (after a
+    message) if the settings could not be saved.
+    """
+    temp = CONFIG_FILE.with_name(CONFIG_FILE.name + ".tmp")
     try:
-        with open(CONFIG_FILE, "w", encoding="utf-8") as f:
+        with open(temp, "w", encoding="utf-8") as f:
             json.dump(config, f, indent=4)
+        os.replace(temp, CONFIG_FILE)
     except OSError as e:
-        print(f"[ERROR] Could not save configuration file: {e}")
+        print(f"[ERROR] Could not save the settings ({e}).")
+        try:
+            temp.unlink()
+        except OSError:
+            pass
+        return False
+    return True
 
 
 def clean_rev_prefix(value: str) -> str:
@@ -323,7 +380,7 @@ def get_xonotic_dirs() -> list[Path]:
     if not dirs:
         old = config.get("xonotic_data_dir")          # single folder of older versions
         dirs = [old] if old else [DEFAULT_XONOTIC_DIR]
-    return [Path(str(d)).expanduser() for d in dirs]
+    return [Path(str(d)).expanduser() for d in dirs if str(d).strip()]
 
 
 def get_workspace_dir() -> Path:
@@ -1906,8 +1963,14 @@ def write_pk3(project_dir: Path, output_path: Path, include_map_source: bool) ->
                 rel_path = file_path.relative_to(project_dir)
                 if not should_pack(rel_path, include_map_source):
                     continue
-                # as_posix() keeps forward slashes, which the PK3 format requires.
-                pk3.write(file_path, rel_path.as_posix())
+                try:
+                    # as_posix() keeps forward slashes, which the PK3 format requires.
+                    pk3.write(file_path, rel_path.as_posix())
+                except (UnicodeEncodeError, ValueError):
+                    # A name that is not valid text (e.g. old Latin-1 bytes) cannot go into a PK3.
+                    print("  [!] Skipped, the file name is not valid text: "
+                          f"{rel_path.as_posix()!r}")
+                    continue
                 print(f"  [+] Added: {rel_path.as_posix()}")
                 packed += 1
         os.replace(temp_path, output_path)
@@ -2009,7 +2072,8 @@ def set_export_path(config: dict) -> None:
         return
     if value.lower() in ("default", ""):
         config["custom_export_dir"] = None
-        save_config(config)
+        if not save_config(config):
+            return
         print("[SUCCESS] Export directory reset to default.")
         return
     new_path = Path(value).expanduser().resolve()
@@ -2017,7 +2081,8 @@ def set_export_path(config: dict) -> None:
         print(f"[ERROR] '{new_path}' does not exist or is not a folder!")
         return
     config["custom_export_dir"] = str(new_path)
-    save_config(config)
+    if not save_config(config):
+        return
     print(f"[SUCCESS] Custom export directory saved: {new_path}")
 
 
@@ -2034,7 +2099,8 @@ def set_pk3_prefix(config: dict) -> None:
         print("[ERROR] The prefix contains characters that are not allowed in file names.")
         return
     config["pk3_prefix"] = value
-    save_config(config)
+    if not save_config(config):
+        return
     print(f"[SUCCESS] PK3 prefix updated to: '{value}'")
 
 
@@ -2051,14 +2117,16 @@ def set_revision_format(config: dict) -> None:
         print("[ERROR] Only letters are allowed (an underscore is added automatically).")
         return
     config["rev_prefix"] = value
-    save_config(config)
+    if not save_config(config):
+        return
     print(f"[SUCCESS] Revision format updated to: '{value}'")
 
 
 def toggle_map_source(config: dict) -> None:
     """Settings option 5: include the .map source file in the .pk3 or not."""
     config["include_map_source"] = not config.get("include_map_source", True)
-    save_config(config)
+    if not save_config(config):
+        return
     state = "included in" if config["include_map_source"] else "left out of"
     print(f"[SUCCESS] The .map source will be {state} the PK3.")
 
@@ -2073,7 +2141,8 @@ def set_projects_folder(config: dict) -> None:
         return
     if value.lower() in ("default", ""):
         config["projects_dir"] = None
-        save_config(config)
+        if not save_config(config):
+            return
         print("[SUCCESS] Projects folder reset to the script's folder.")
         return
     new_path = Path(value).expanduser().resolve()
@@ -2087,7 +2156,8 @@ def set_projects_folder(config: dict) -> None:
             print(f"[ERROR] Could not create folder: {e}")
             return
     config["projects_dir"] = str(new_path)
-    save_config(config)
+    if not save_config(config):
+        return
     print(f"[SUCCESS] Projects folder saved: {new_path}")
 
 
@@ -2116,7 +2186,8 @@ def add_search_path(config: dict, shown: list) -> None:
         print("[INFO] That path is already in the list.")
     else:
         config["xonotic_dirs"] = shown + [str(new_path)]
-        save_config(config)
+        if not save_config(config):
+            return
         print(f"[SUCCESS] Path added: {new_path}")
 
 
@@ -2130,14 +2201,16 @@ def remove_search_path(config: dict, shown: list) -> None:
         return
     removed = shown.pop(int(value) - 1)
     config["xonotic_dirs"] = shown or None     # never leave the list empty
-    save_config(config)
+    if not save_config(config):
+        return
     print(f"[SUCCESS] Path removed: {removed}")
 
 
 def reset_search_paths(config: dict) -> None:
     """Go back to the default search path (~/.xonotic)."""
     config["xonotic_dirs"] = None
-    save_config(config)
+    if not save_config(config):
+        return
     print(f"[SUCCESS] Search paths reset to the default ({DEFAULT_XONOTIC_DIR}).")
 
 
@@ -2326,6 +2399,7 @@ def make_project_folders(project_dir: Path) -> bool:
             (project_dir / subdir).mkdir(parents=True, exist_ok=True)
     except OSError as e:
         print(f"[ERROR] Could not create the folder structure: {e}")
+        shutil.rmtree(project_dir, ignore_errors=True)       # no half-made project behind
         return False
     return True
 

@@ -32,21 +32,18 @@
 #   make settings              settings menu
 #   make help                  help screen
 #
-# SETTINGS are stored in 'mapping_helper.conf' next to this Makefile (Make
-# syntax instead of JSON, so no extra tools are needed). Change them in the
-# settings menu (press 's'). Keys: EXPORT_DIR, PK3_PREFIX, REV_PREFIX,
+# SETTINGS are stored in 'mapping_helper.conf' next to this Makefile as plain
+# 'KEY = value' lines (one per line, the value is taken literally to the end of the line).
+# Change them in the settings menu (press 's'). Keys: EXPORT_DIR, PK3_PREFIX, REV_PREFIX,
 # XONOTIC_DIRS (search paths for assets, separated by ':', default ~/.xonotic),
 # INCLUDE_MAP_SOURCE (yes/no), PROJECTS_DIR (where the script works).
+# A value given on the command line or in the environment wins over the file:
+#   PK3_PREFIX=test_ make pk3 MAP=Name
 #
-# FILE LAYOUT (search for the banner of a section):
-#   - settings and variables        defaults, mapping_helper.conf, MAP / NAME / KEY / VALUE
-#   - define COMMON                 the shell helpers, grouped into labelled sections; they
-#                                   are expanded into every recipe that needs them
-#   - SMALL TARGETS                 banner, help, settings, get / set, check-map, new
-#   - 1) EXPORT ASSETS              one shell function per phase, run in order at the end
-#   - 2) RENAME MAP                 ask / plan / check / preview / perform / report
-#   - 3) PACK IT                    packer, map name, revision suffix, archive
-#   - MAIN PROGRAM LOOP             start menu and project menu
+# SAFE VALUES: the file is read by the shell, never by Make, and recipes use settings as
+# "$VAR" only. Paths and names with spaces, '$', '#', quotes or backticks therefore work.
+# Only on the command line Make itself expands '$': write 'MAP=A$$B' there for a folder
+# called 'A$B'. Inside the menus nothing needs escaping.
 # =============================================================================
 
 SHELL        := /bin/bash
@@ -56,28 +53,22 @@ SHELL        := /bin/bash
 .DEFAULT_GOAL := menu
 MAKEFLAGS    += --no-print-directory
 
-# Directory/path of this Makefile (taken before any include).
-SELF   := $(abspath $(lastword $(MAKEFILE_LIST)))
-MK_DIR := $(patsubst %/,%,$(dir $(SELF)))
-CONF   := $(MK_DIR)/mapping_helper.conf
-
-# ---- Settings (defaults; mapping_helper.conf and the command line override) --
-EXPORT_DIR         ?=
-PK3_PREFIX         ?=
-REV_PREFIX         ?=
-XONOTIC_DATA_DIR   ?=
-XONOTIC_DIRS       ?=
-INCLUDE_MAP_SOURCE ?= yes
-PROJECTS_DIR       ?=
--include $(CONF)
-
-# Effective projects folder: the setting, else the folder of this Makefile.
-WORKSPACE   = $(or $(strip $(PROJECTS_DIR)),$(MK_DIR))
-MAP        ?=
-NAME       ?=
-KEY        ?=
-VALUE      ?=
-PROJECT_DIR = $(WORKSPACE)/$(MAP)
+# Directory/path of this Makefile. They reach the recipe shells through the environment
+# ($SELF, $MK_DIR). Recipes never paste user-controlled text (settings, paths, map names)
+# into a command with $(...): Make would expand '$' and '#' inside it. See "SAFE VALUES".
+#
+# GNU make cannot handle spaces in the file name it is given with -f (it splits the list of
+# makefiles at spaces). A folder with spaces is no problem when you start make from inside
+# it ('cd <folder> && make'), which is the normal way to use this Makefile.
+ifneq ($(words $(MAKEFILE_LIST)),1)
+$(error Please start make from inside the folder of this Makefile: 'cd' into it and run 'make'. The path you gave with -f contains spaces, which make cannot handle)
+endif
+SELF_FILE := $(MAKEFILE_LIST)
+# The folder is asked from the shell: $(dir ...) and $(abspath ...) would split a path with spaces.
+MK_DIR    := $(shell cd "$(dir $(SELF_FILE))" && pwd)
+SELF_NAME := $(notdir $(SELF_FILE))
+SELF      := $(MK_DIR)/$(SELF_NAME)
+export SELF MK_DIR SELF_NAME
 
 .PHONY: menu banner help settings get set new check-map assets textures rename pk3
 
@@ -106,17 +97,92 @@ confirm() { ask "$$1 [y/N]: "; case "$${ANS,,}" in y|yes) return 0;; *) return 1
 
 yesno() { case "$${1,,}" in yes|true|1) printf yes;; *) printf no;; esac; }
 
-# ---- SETTINGS ACCESS (read through 'make get', write through 'make set') -------
-# cfg <KEY>: read a fresh effective value (settings may change while running).
-cfg() { $(MAKE) -s -f "$(SELF)" get KEY="$$1"; }
+# ---- ENVIRONMENT CHECKS (programs this Makefile needs, awkward file names) ------------
+# require <program>...: stop with a hint if a program is not installed.
+require() {
+  local t; local -a missing=()
+  for t in "$$@"; do command -v "$$t" >/dev/null 2>&1 || missing+=("$$t"); done
+  if [ "$${#missing[@]}" -gt 0 ]; then
+    echo "[ERROR] Missing program(s): $${missing[*]}" >&2
+    echo "        Install them with your package manager (Arch/CachyOS: sudo pacman -S unzip zip grep gawk findutils coreutils sed)." >&2
+    exit 1
+  fi
+}
 
-# setcfg <KEY> <VALUE>: store a setting in mapping_helper.conf.
-setcfg() { $(MAKE) -s -f "$(SELF)" set KEY="$$1" VALUE="$$2" >/dev/null; }
+# require_gnu: this Makefile uses GNU features (grep -P, find -printf, realpath -m).
+require_gnu() {
+  if ! echo x | grep -P 'x' >/dev/null 2>&1 \
+     || ! find /dev/null -maxdepth 0 -printf '' >/dev/null 2>&1 \
+     || ! realpath -m / >/dev/null 2>&1; then
+    echo "[ERROR] This Makefile needs the GNU versions of grep (with -P), find and realpath." >&2
+    echo "        On macOS install them with Homebrew (grep, findutils, coreutils) and put them first in PATH." >&2
+    exit 1
+  fi
+}
+
+# File lists are one name per line, so a file with a line break in its name cannot be listed.
+# NOFUNNY is a 'find' test that leaves such files out; warn_funny reports how many there are.
+NOFUNNY=(! -path $$'*\n*')
+# warn_funny <folder>: say how many files of the folder are ignored because of that.
+warn_funny() {
+  local n; n="$$(find -H "$$1" -xtype f -path $$'*\n*' -printf x 2>/dev/null | wc -c)"
+  if [ "$$n" -gt 0 ]; then echo "[WARNING] $$n file(s) with a line break in the name are ignored: $$1"; fi
+}
+
+# ---- SETTINGS (plain 'KEY = value' file, read and written by the shell) --------------
+# The file is never parsed by Make, so values may contain '$', '#', quotes and spaces.
+CONF="$$MK_DIR/mapping_helper.conf"
+SETTING_KEYS=(EXPORT_DIR PK3_PREFIX REV_PREFIX XONOTIC_DATA_DIR XONOTIC_DIRS INCLUDE_MAP_SOURCE PROJECTS_DIR)
+# A value given on the command line or in the environment wins over the file. Remember
+# those values now, before anything else could assign a variable of the same name.
+declare -A ENV_SETTINGS=()
+for k in "$${SETTING_KEYS[@]}"; do
+  if [ -n "$${!k+x}" ]; then ENV_SETTINGS[$$k]="$${!k}"; fi
+done
+unset k
+
+# cfg <KEY>: the effective value of a setting: command line / environment first, then the
+# last assignment in the file, then the default (INCLUDE_MAP_SOURCE: yes, all others: empty).
+cfg() {
+  local key="$$1" line val=""
+  if [ -n "$${ENV_SETTINGS[$$key]+x}" ]; then printf '%s' "$${ENV_SETTINGS[$$key]}"; return 0; fi
+  if [ "$$key" = INCLUDE_MAP_SOURCE ]; then val=yes; fi
+  if [ -r "$$CONF" ]; then
+    while IFS= read -r line || [ -n "$$line" ]; do
+      line="$${line%$$'\r'}"
+      if [[ "$$line" =~ ^[[:space:]]*([A-Z0-9_]+)[[:space:]]*[:?]?=[[:space:]]*(.*)$$ ]] \
+         && [ "$${BASH_REMATCH[1]}" = "$$key" ]; then
+        val="$${BASH_REMATCH[2]}"
+      fi
+    done < "$$CONF"
+  fi
+  printf '%s' "$$(trim "$$val")"
+}
+
+# setcfg <KEY> <VALUE>: store a setting, replacing earlier lines of that key. The value is
+# written as it is. Returns 1 (after a message) if the file cannot be written.
+setcfg() {
+  local key="$$1" value="$$2" tmpf
+  case "$$value" in *$$'\n'*|*$$'\r'*) echo "[ERROR] A setting cannot contain a line break." >&2; return 1;; esac
+  tmpf="$$CONF.tmp.$$$$"
+  if ! { { grep -v -E "^[[:space:]]*$${key}[[:space:]]*[:?]?=" "$$CONF" 2>/dev/null || true; } > "$$tmpf" \
+         && printf '%s = %s\n' "$$key" "$$value" >> "$$tmpf" \
+         && mv -f -T -- "$$tmpf" "$$CONF"; } 2>/dev/null; then
+    rm -f -- "$$tmpf" 2>/dev/null
+    echo "[ERROR] Could not save the settings: '$$CONF' (or its folder) is not writable." >&2
+    return 1
+  fi
+}
+
+# workspace: the folder that holds the map folders (setting PROJECTS_DIR, else the folder
+# of this Makefile).
+workspace() { local w; w="$$(cfg PROJECTS_DIR)"; printf '%s' "$${w:-$$MK_DIR}"; }
 
 # Search paths for assets, one per line: XONOTIC_DIRS (':' separated), else the folder of
 # older versions (XONOTIC_DATA_DIR), else the Linux default ~/.xonotic.
 xdirs() {
-  local d="$(strip $(XONOTIC_DIRS))" old="$(strip $(XONOTIC_DATA_DIR))" p; local -a parts=()
+  local d old p; local -a parts=()
+  d="$$(cfg XONOTIC_DIRS)"; old="$$(cfg XONOTIC_DATA_DIR)"
   if [ -n "$$d" ]; then IFS=: read -r -a parts <<< "$$d"
   elif [ -n "$$old" ]; then parts=("$$old")
   else parts=("$$HOME/.xonotic"); fi
@@ -124,7 +190,10 @@ xdirs() {
 }
 
 # Revision prefix: '_r', 'r' and ' r ' all become 'r'.
-revprefix() { printf '%s' "$(REV_PREFIX)" | sed 's/^[[:space:]_]*//;s/[[:space:]]*$$//'; }
+revprefix() { printf '%s' "$$(cfg REV_PREFIX)" | sed 's/^[[:space:]_]*//;s/[[:space:]]*$$//'; }
+
+# The folder of the map given as MAP=<name> (an empty MAP gives the projects folder + '/').
+PROJECT_DIR="$$(workspace)/$${MAP:-}"
 
 # ---- ASSET SOURCES (search paths, PK3s, loose files) ---------------------------
 # Every .pk3 below the search paths (subfolders included: data/, dlcache, ...), one per
@@ -180,21 +249,21 @@ sound_slot() {
 # Real .map sources in a folder, newest first (autosaves ignored).
 find_maps() { find "$$1" -maxdepth 1 -type f -name '*.map' ! -iname '*.autosave*' -printf '%T@ %f\n' | sort -rn | sed 's/^[^ ]* //'; }
 
-# pick_map_file <maps_dir>: result in MAPFILE; returns 1 if none/cancelled.
+# pick_map_file <maps_dir>: result in PICKED_MAP; returns 1 if none/cancelled.
 pick_map_file() {
   local maps="$$1" c i choice; local -a cand=()
   while IFS= read -r c; do cand+=("$$c"); done < <(find_maps "$$maps")
   if [ "$${#cand[@]}" -eq 0 ]; then echo "[ERROR] No .map file found in '$$maps'!"; return 1; fi
-  if [ "$${#cand[@]}" -eq 1 ]; then MAPFILE="$$maps/$${cand[0]}"; return 0; fi
+  if [ "$${#cand[@]}" -eq 1 ]; then PICKED_MAP="$$maps/$${cand[0]}"; return 0; fi
   echo; echo "Multiple .map files found (newest first):"
   i=1; for c in "$${cand[@]}"; do echo "  $$i) $$c"; i=$$((i+1)); done
   ask "> Select file: "; choice="$${ANS,,}"
   case "$$choice" in
     c|x|q) echo "[INFO] Cancelled."; return 1;;
-    "") MAPFILE="$$maps/$${cand[0]}"; return 0;;
+    "") PICKED_MAP="$$maps/$${cand[0]}"; return 0;;
   esac
   if [[ "$$choice" =~ ^[0-9]+$$ ]] && [ "$$choice" -ge 1 ] && [ "$$choice" -le "$${#cand[@]}" ]; then
-    MAPFILE="$$maps/$${cand[$$((choice-1))]}"; return 0
+    PICKED_MAP="$$maps/$${cand[$$((choice-1))]}"; return 0
   fi
   echo "[ERROR] Invalid selection."; return 1
 }
@@ -506,7 +575,7 @@ settings_menu() {
       for x in "$${sdirs[@]:1}"; do echo "                         $$x"; done
     else echo "4) Search Paths:         [Default: $$HOME/.xonotic]"; fi
     echo "5) Include .map in PK3:  $$src"
-    if [ -n "$$pd" ]; then echo "6) Projects Folder:      $$pd"; else echo "6) Projects Folder:      [Default: $(MK_DIR)]"; fi
+    if [ -n "$$pd" ]; then echo "6) Projects Folder:      $$pd"; else echo "6) Projects Folder:      [Default: $$MK_DIR]"; fi
     rule "-"
     echo; ask "> Select option: "; choice="$${ANS,,}"
     case "$$choice" in
@@ -592,37 +661,39 @@ settings:
 	$(COMMON)
 	settings_menu
 
-# Print one effective setting (used by the menus to read fresh values).
+# Print one effective setting (KEY=<name>); WORKSPACE is the folder the script works in.
 get:
 	$(COMMON)
-	case "$(KEY)" in
-	  WORKSPACE) printf '%s' "$(WORKSPACE)";;
-		  EXPORT_DIR|PK3_PREFIX|REV_PREFIX|XONOTIC_DATA_DIR|XONOTIC_DIRS|PROJECTS_DIR|INCLUDE_MAP_SOURCE) printf '%s' "$($(KEY))";;
+	case "$${KEY:-}" in
+	  WORKSPACE) workspace;;
+	  EXPORT_DIR|PK3_PREFIX|REV_PREFIX|XONOTIC_DATA_DIR|XONOTIC_DIRS|PROJECTS_DIR|INCLUDE_MAP_SOURCE) cfg "$$KEY";;
 	esac
 
 # Store a setting in mapping_helper.conf (an empty VALUE resets it).
 set:
-	case "$(KEY)" in EXPORT_DIR|PK3_PREFIX|REV_PREFIX|XONOTIC_DATA_DIR|XONOTIC_DIRS|PROJECTS_DIR|INCLUDE_MAP_SOURCE) ;; *) echo "[ERROR] Unknown setting '$(KEY)'" >&2; exit 1;; esac
-	touch "$(CONF)"
-	grep -v -E '^$(KEY)[[:space:]]*[:?]?=' "$(CONF)" > "$(CONF).tmp" || true
-	printf '%s = %s\n' '$(KEY)' '$(VALUE)' >> "$(CONF).tmp"
-	mv "$(CONF).tmp" "$(CONF)"
+	$(COMMON)
+	case "$${KEY:-}" in EXPORT_DIR|PK3_PREFIX|REV_PREFIX|XONOTIC_DATA_DIR|XONOTIC_DIRS|PROJECTS_DIR|INCLUDE_MAP_SOURCE) ;; *) echo "[ERROR] Unknown setting '$${KEY:-}'" >&2; exit 1;; esac
+	setcfg "$$KEY" "$${VALUE-}" || exit 1
 
 check-map:
-	if [ -z "$(MAP)" ]; then echo "[ERROR] No map given. Use MAP=<folder name> or run 'make' for the menu." >&2; exit 1; fi
-	if [ ! -d "$(PROJECT_DIR)" ]; then echo "[ERROR] Project directory '$(PROJECT_DIR)' not found!" >&2; exit 1; fi
+	$(COMMON)
+	if [ -z "$${MAP:-}" ]; then echo "[ERROR] No map given. Use MAP=<folder name> or run 'make' for the menu." >&2; exit 1; fi
+	if [ ! -d "$$PROJECT_DIR" ]; then echo "[ERROR] Project directory '$$PROJECT_DIR' not found!" >&2; exit 1; fi
 
 # Create a new map folder with the standard Xonotic layout (make new NAME=Foo).
 new:
 	$(COMMON)
-	name="$(NAME)"
+	name="$${NAME:-}"
 	if [ -z "$$name" ]; then ask "> Enter new map folder name: "; name="$$ANS"; fi
 	case "$${name,,}" in c|x|"") echo "[INFO] Cancelled."; exit 0;; esac
 	if ! err="$$(validate_name "$$name")"; then echo "[ERROR] $$err"; exit 1; fi
-	pdir="$(WORKSPACE)/$$name"
+	pdir="$$(workspace)/$$name"
 	if [ -e "$$pdir" ]; then echo "[ERROR] '$$pdir' already exists - nothing was changed."; exit 1; fi
-	mkdir "$$pdir"
-	for s in "$${NEW_SUBDIRS[@]}"; do mkdir -p "$$pdir/$$s"; done
+	mkdir -- "$$pdir"
+	# If a sub-folder cannot be created, do not leave a half-made project behind.
+	for s in "$${NEW_SUBDIRS[@]}"; do
+	  if ! mkdir -p -- "$$pdir/$$s"; then echo "[ERROR] Could not create the folder structure"; rm -rf -- "$$pdir"; exit 1; fi
+	done
 	echo; echo "[DONE] Created map folder: $$pdir"
 	for s in "$${NEW_SUBDIRS[@]}"; do echo "  [DIR] $$name/$$s/"; done
 
@@ -633,10 +704,12 @@ textures: assets
 
 assets: check-map
 	$(COMMON)
-	maps_dir="$(PROJECT_DIR)/maps"
+	require unzip awk find sed grep sort realpath paste mktemp cut tr head wc
+	require_gnu
+	maps_dir="$$PROJECT_DIR/maps"
 	if [ ! -d "$$maps_dir" ]; then echo "[ERROR] Subfolder '$$maps_dir' does not exist!"; exit 1; fi
 	pick_map_file "$$maps_dir" || exit 0
-	map_file="$$MAPFILE"
+	map_file="$$PICKED_MAP"
 	echo; echo "[INFO] Analyzing map file: $${map_file##*/}..."
 	tmp="$$(mktemp -d)"; trap 'rm -rf "$$tmp"' EXIT
 	printf '%s\n' "$${TOOL_TEXTURES[@]}" > "$$tmp/tools"
@@ -788,7 +861,7 @@ assets: check-map
 	parse_own_shaders() {
 	  : > "$$tmp/defined"; : > "$$tmp/ownrows"
 	  shopt -s nullglob
-	  for sf in "$(PROJECT_DIR)/scripts"/*.shader; do
+	  for sf in "$$PROJECT_DIR/scripts"/*.shader; do
 	    parse_shader "$$sf" > "$$tmp/p"
 	    awk -F'\t' '$$1 == "D" { print $$2 }' "$$tmp/p" | LC_ALL=C sort -u > "$$tmp/pd"
 	    awk -F'\t' '$$1 == "R" { print $$3 }' "$$tmp/p" | LC_ALL=C sort -u > "$$tmp/pr"
@@ -820,19 +893,21 @@ assets: check-map
 	  fi
 	  : > "$$tmp/index.raw"
 	  for p in "$${pks[@]}"; do
-	    if ! unzip -Z1 "$$p" 2>/dev/null | LC_ALL=C awk -v pk="$$p" '!/\/$$/ { print tolower($$0) "\t" pk "\t" $$0 }' >> "$$tmp/index.raw"; then
+	    if ! unzip -Z1 "$$p" 2>/dev/null | LC_ALL=C awk -v pk="$$p" '!/\/$$/ && index($$0, "\t") == 0 { print tolower($$0) "\t" pk "\t" $$0 }' >> "$$tmp/index.raw"; then
 	      echo "[WARNING] Skipping unreadable archive $${p##*/}"
 	    fi
 	  done
 	  : > "$$tmp/index.loose"
 	  for f in "$${lfs[@]}"; do
-	    find -H "$$f" -xtype f ! -iname '*.pk3' -printf '%P\n' | LC_ALL=C awk -v d="$$f" 'tolower($$0) !~ /\.pk3dir\// { print tolower($$0) "\t" d "\t" $$0 }' >> "$$tmp/index.loose"
+	    warn_funny "$$f"
+	    find -H "$$f" -xtype f "$${NOFUNNY[@]}" ! -iname '*.pk3' -printf '%P\n' | LC_ALL=C awk -v d="$$f" 'tolower($$0) !~ /\.pk3dir\// && index($$0, "\t") == 0 { print tolower($$0) "\t" d "\t" $$0 }' >> "$$tmp/index.loose"
 	  done
 	  # PK3s first, loose files only as fallback: the first entry of a path wins.
 	  cat "$$tmp/index.raw" "$$tmp/index.loose" | awk -F'\t' '!seen[$$1]++' > "$$tmp/index"
-	  PD="$(PROJECT_DIR)"; ROOT="$$(realpath "$$PD")"
+	  PD="$$PROJECT_DIR"; ROOT="$$(realpath "$$PD")"
 	  # What the project already has (files made by you or exported earlier).
-	  find "$$PD" -xtype f -printf '%P\n' | LC_ALL=C awk '{ print tolower($$0) "\tLOCAL\t" $$0 }' > "$$tmp/index.local"
+	  warn_funny "$$PD"
+	  find "$$PD" -xtype f "$${NOFUNNY[@]}" -printf '%P\n' | LC_ALL=C awk 'index($$0, "\t") == 0 { print tolower($$0) "\tLOCAL\t" $$0 }' > "$$tmp/index.local"
 	  declare -gA IDXP=() IDXN=() LOC=()
 	  while IFS=$$'\t' read -r k p n; do IDXP["$$k"]="$$p"; IDXN["$$k"]="$$n"; done < "$$tmp/index"
 	  while IFS=$$'\t' read -r k p n; do LOC["$$k"]="$$n"; done < "$$tmp/index.local"
@@ -1050,7 +1125,7 @@ assets: check-map
 	  fi
 	  if [ "$${#missing[@]}" -gt 0 ] || [ -s "$$tmp/missing_sounds" ] || [ -s "$$tmp/missing_models" ]; then
 	    # For every name that was not found: files with the same name at another path.
-	    find "$$PD" -xtype f -printf '%P\n' | LC_ALL=C awk '{ print tolower($$0) "\tLOCAL\t" $$0 }' > "$$tmp/index.local"
+	    find "$$PD" -xtype f "$${NOFUNNY[@]}" -printf '%P\n' | LC_ALL=C awk 'index($$0, "\t") == 0 { print tolower($$0) "\tLOCAL\t" $$0 }' > "$$tmp/index.local"
 	    cat "$$tmp/index" "$$tmp/index.local" > "$$tmp/index.hint"
 	    { printf '%s\n' "$${missing[@]}"; cat "$$tmp/missing_sounds" "$$tmp/missing_models"; } | { grep -v '^$$' || true; } | while IFS= read -r nm; do s="$${nm##*/}"; printf '%s\n' "$${s%.*}"; done > "$$tmp/stems"
 	    LC_ALL=C awk -F'\t' 'NR == FNR { want[$$0] = 1; next } { n = split($$1, a, "/"); b = a[n]; sub(/\.[a-z0-9]+$$/, "", b); if (b in want) print b "\t" $$3 "\t" $$2 }' "$$tmp/stems" "$$tmp/index.hint" > "$$tmp/hints"
@@ -1110,8 +1185,9 @@ assets: check-map
 # =============================================================================
 rename: check-map
 	$(COMMON)
-	maps_dir="$(PROJECT_DIR)/maps"
-	pdir="$(PROJECT_DIR)"
+	require find sort mv
+	maps_dir="$$PROJECT_DIR/maps"
+	pdir="$$PROJECT_DIR"
 
 	# Ask for the new name (result in new_base). Cancelling, a bad name or the
 	# current name ends the recipe.
@@ -1132,12 +1208,12 @@ rename: check-map
 	    if [ ! -d "$$pdir/$$sub" ]; then continue; fi
 	    while IFS= read -r e; do
 	      if starts_with_base "$$e" "$$current_base"; then SRC+=("$$sub/$$e"); DST+=("$$sub/$$new_base$${e:$${#current_base}}"); fi
-	    done < <(find "$$pdir/$$sub" -mindepth 1 -maxdepth 1 -printf '%f\n' | LC_ALL=C sort)
+	    done < <(find "$$pdir/$$sub" -mindepth 1 -maxdepth 1 "$${NOFUNNY[@]}" -printf '%f\n' | LC_ALL=C sort)
 	  done
 
 	  # The project folder follows the map name.
 	  new_folder=""
-	  if [ "$(MAP)" != "$$new_base" ]; then new_folder="$(WORKSPACE)/$$new_base"; fi
+	  if [ "$${MAP:-}" != "$$new_base" ]; then new_folder="$$(workspace)/$$new_base"; fi
 	}
 
 	# Refuse to run if a target already exists (and is not itself being renamed).
@@ -1164,10 +1240,10 @@ rename: check-map
 	    if [ -d "$$pdir/$${SRC[$$i]}" ]; then kind="DIR "; else kind="FILE"; fi
 	    echo "  [$$kind] $${SRC[$$i]}  ->  $${DST[$$i]}"
 	  done
-	  if [ -n "$$new_folder" ]; then echo "  [DIR ] project folder: $(MAP)  ->  $$new_base"; fi
+	  if [ -n "$$new_folder" ]; then echo "  [DIR ] project folder: $${MAP:-}  ->  $$new_base"; fi
 	  echo "  [INFO] The title in '$$new_base.mapinfo' will be set to '$$new_base'."
 	  # Hint against a doubled prefix in the .pk3 name (the packer adds its own).
-	  pf="$(strip $(PK3_PREFIX))"
+	  pf="$$(cfg PK3_PREFIX)"
 	  if [ -n "$$pf" ] && [[ "$${new_base,,}" == "$${pf,,}"* ]]; then
 	    echo "  [NOTE] The name already starts with your PK3 prefix '$$pf'. That prefix is added automatically when packing,"
 	    echo "         so the .pk3 would be called '$$pf$$new_base.pk3'."
@@ -1221,7 +1297,7 @@ rename: check-map
 	# ---- Run -----------------------------------------------------------------------
 	if [ ! -d "$$maps_dir" ]; then echo "[ERROR] Directory '$$maps_dir' does not exist!"; exit 1; fi
 	pick_map_file "$$maps_dir" || exit 0
-	current_base="$${MAPFILE##*/}"; current_base="$${current_base%.map}"
+	current_base="$${PICKED_MAP##*/}"; current_base="$${current_base%.map}"
 	echo; echo "[INFO] Current map name: $$current_base"
 	ask_new_name
 	plan_renames
@@ -1240,12 +1316,14 @@ rename: check-map
 # =============================================================================
 pk3: check-map
 	$(COMMON)
-	pd="$(PROJECT_DIR)"; maps_dir="$$pd/maps"; project_name="$(MAP)"
-	include_src="$$(yesno "$(strip $(INCLUDE_MAP_SOURCE))")"
+	require find sort awk sed mktemp stat realpath
+	require_gnu
+	pd="$$PROJECT_DIR"; maps_dir="$$pd/maps"; project_name="$${MAP:-}"
+	include_src="$$(yesno "$$(cfg INCLUDE_MAP_SOURCE)")"
 	# Target folder and file name: prefix + name (+ revision).
-	prefix="$(strip $(PK3_PREFIX))"
+	prefix="$$(cfg PK3_PREFIX)"
 	rev_prefix="$$(revprefix)"
-	custom="$(strip $(EXPORT_DIR))"
+	custom="$$(cfg EXPORT_DIR)"
 	if [ -n "$$custom" ]; then export_dir="$$custom"; else export_dir="$$pd"; fi
 
 	# Choose the tool that writes the archive (result in packer).
@@ -1349,13 +1427,13 @@ pk3: check-map
 	}
 
 	# List the files to pack (sorted, filtered by the packing rules) into $tmp/files.
-	# File list (sorted), filtered by the packing rules.
 	list_pack_files() {
 	  tmp="$$(mktemp -d)"; trap 'rm -rf "$$tmp"' EXIT
+	  warn_funny "$$pd"
 	  : > "$$tmp/files"
 	  while IFS= read -r rel; do
 	    if should_pack "$$rel"; then echo "$$rel" >> "$$tmp/files"; fi
-	  done < <(cd "$$pd" && find . -type f -printf '%P\n' | LC_ALL=C sort)
+	  done < <(cd "$$pd" && find . -type f "$${NOFUNNY[@]}" -printf '%P\n' | LC_ALL=C sort)
 	  packed="$$(wc -l < "$$tmp/files")"
 	  if [ "$$packed" -eq 0 ]; then echo "[ERROR] Packing failed: nothing to pack."; exit 1; fi
 	  while IFS= read -r rel; do echo "  [+] Added: $$rel"; done < "$$tmp/files"
@@ -1402,7 +1480,7 @@ menu:
 	PROJ=""
 
 	list_projects() {
-	  local w n; w="$$(cfg WORKSPACE)"
+	  local w n; w="$$(workspace)"
 	  if [ ! -d "$$w" ]; then return 0; fi
 	  find "$$w" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' | LC_ALL=C sort | while IFS= read -r n; do
 	    if [ -d "$$w/$$n/maps" ]; then
@@ -1411,10 +1489,10 @@ menu:
 	  done
 	}
 
-	print_header() { rule =; $(MAKE) -s -f "$(SELF)" banner; status_note; rule =; }
+	print_header() { rule "="; $(MAKE) -s -C "$$MK_DIR" -f "$$SELF_NAME" banner; status_note; rule "="; }
 
 	print_main_menu() {
-	  local w; w="$$(cfg WORKSPACE)"
+	  local w; w="$$(workspace)"
 	  echo; rule "="
 	  echo "MAIN MENU"
 	  echo "  Projects folder: $$w"
@@ -1429,7 +1507,7 @@ menu:
 	  local w entry lower n i; local -a projects
 	  PROJ=""
 	  while true; do
-	    w="$$(cfg WORKSPACE)"
+	    w="$$(workspace)"
 	    mapfile -t projects < <(list_projects)
 	    if [ "$${#projects[@]}" -gt 0 ]; then
 	      echo; echo "Projects found:"
@@ -1461,7 +1539,7 @@ menu:
 	  local w name lower err pdir s
 	  PROJ=""
 	  while true; do
-	    w="$$(cfg WORKSPACE)"
+	    w="$$(workspace)"
 	    if [ ! -d "$$w" ]; then
 	      echo "[ERROR] Projects folder '$$w' does not exist!"
 	      echo "        Change it in the settings (press 's')."
@@ -1494,13 +1572,13 @@ menu:
 	  PROJ="$$name"; return 0
 	}
 
-	act() { $(MAKE) -s -f "$(SELF)" "$$1" MAP="$$2" || true; }
+	act() { MAP="$$2" $(MAKE) -s -C "$$MK_DIR" -f "$$SELF_NAME" "$$1" || true; }
 
 	# Action menu for one project; returns on 'c'.
 	project_menu() {
 	  local map="$$1" pdir choice
 	  while true; do
-	    pdir="$$(cfg WORKSPACE)/$$map"
+	    pdir="$$(workspace)/$$map"
 	    echo; rule "="
 	    echo "Active Project: $$map"
 	    status_note "$$pdir"
@@ -1512,7 +1590,7 @@ menu:
 	    case "$$choice" in
 	      1) act assets "$$map";;
 	      2) tmpf=$$(mktemp)
-	         RENAME_OUT="$$tmpf" $(MAKE) -s -f "$(SELF)" rename MAP="$$map" || true
+	         RENAME_OUT="$$tmpf" MAP="$$map" $(MAKE) -s -C "$$MK_DIR" -f "$$SELF_NAME" rename || true
 	         if [ -s "$$tmpf" ]; then map=$$(cat "$$tmpf"); fi
 	         rm -f "$$tmpf";;
 	      3) act pk3 "$$map";;
